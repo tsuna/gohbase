@@ -501,6 +501,85 @@ func TestServerErrorRead(t *testing.T) {
 	}
 }
 
+// TestReceiveCloseDuringReadDeadlineReset verifies that the reader completes an RPC
+// when Close races with resetting the read deadline for the last outstanding request.
+// receive has already removed the RPC from sent at this point, so shutdown cannot
+// fail it. Returning on the deadline error without delivering a result would leave
+// callers waiting indefinitely, since the normal result-delivery defer has not yet
+// been registered.
+//
+// The mock SetReadDeadline callback checks that sent is empty, calls Close, and
+// returns net.ErrClosed to force this ordering without relying on goroutine timing.
+// The subtests cover a single write and a batch of 47 writes, requiring every call
+// to receive the error even though shutdown can no longer find its RPC.
+func TestReceiveCloseDuringReadDeadlineReset(t *testing.T) {
+	for _, numCalls := range []int{1, 47} {
+		t.Run(fmt.Sprintf("calls=%d", numCalls), func(t *testing.T) {
+			ctrl := test.NewController(t)
+			defer ctrl.Finish()
+			mockConn := mock.NewMockConn(ctrl)
+			c := &client{
+				conn:     mockConn,
+				done:     make(chan struct{}),
+				sent:     make(map[uint32]hrpc.Call),
+				inFlight: 1,
+				logger:   slog.Default(),
+			}
+
+			calls := make([]hrpc.Call, numCalls)
+			for i := range calls {
+				call, err := hrpc.NewPutStr(context.Background(), "test1", "row",
+					map[string]map[string][]byte{"cf": {"key": []byte("value")}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				calls[i] = call
+			}
+			if numCalls == 1 {
+				c.sent[1] = calls[0]
+			} else {
+				batch := newMulti(numCalls)
+				batch.add(calls)
+				c.sent[1] = batch
+			}
+
+			// Close after receive removes the RPC from sent, but before it delivers results.
+			mockConn.EXPECT().SetReadDeadline(time.Time{}).DoAndReturn(func(time.Time) error {
+				if len(c.sent) != 0 {
+					t.Fatal("RPC is still pending when resetting the read deadline")
+				}
+				c.Close()
+				return net.ErrClosed
+			})
+			mockConn.EXPECT().Close().Return(nil)
+
+			header, err := proto.Marshal(&pb.ResponseHeader{CallId: proto.Uint32(1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := protowire.AppendBytes(nil, header)
+			packet := make([]byte, 4)
+			binary.BigEndian.PutUint32(packet, uint32(len(response)))
+			packet = append(packet, response...)
+
+			wantErr := ServerError{net.ErrClosed}
+			if err := c.receive(bytes.NewReader(packet)); err != wantErr {
+				t.Fatalf("receive returned %v, want %v", err, wantErr)
+			}
+			for i, call := range calls {
+				select {
+				case result := <-call.ResultChan():
+					if result.Error != wantErr {
+						t.Errorf("call %d returned %v, want %v", i, result.Error, wantErr)
+					}
+				default:
+					t.Errorf("call %d received no result after Close", i)
+				}
+			}
+		})
+	}
+}
+
 func TestServerErrorExceptionResponse(t *testing.T) {
 	ctrl := test.NewController(t)
 	defer ctrl.Finish()

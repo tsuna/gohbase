@@ -605,7 +605,11 @@ func (c *client) receive(r io.Reader) (err error) {
 	}
 
 	if err := c.inFlightDown(); err != nil {
-		return ServerError{err}
+		// The RPC is no longer in sent map, so shutdown cannot deliver its result.
+		rpcErr := ServerError{err}
+		c.trackRPCResult(rpc, "error")
+		returnResult(rpc, nil, rpcErr)
+		return rpcErr
 	}
 
 	select {
