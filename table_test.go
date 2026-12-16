@@ -15,8 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/tsuna/gohbase"
 	"github.com/tsuna/gohbase/hrpc"
+	"github.com/tsuna/gohbase/pb"
 )
 
 // Name of the meta region.
@@ -158,6 +160,70 @@ func TestCreateTableWithAttributes(t *testing.T) {
 
 	if len(rsp) != 1 {
 		t.Errorf("Meta returned %d rows for table '%s' , want 1", len(rsp), testTableName)
+	}
+}
+
+// TestCreateTableWithColumnFamilyConfiguration reads back the schema from HBase to verify
+// that each family keeps its custom settings and attributes after creation.
+func TestCreateTableWithColumnFamilyConfiguration(t *testing.T) {
+	ac := gohbase.NewAdminClient(*host)
+	name := []byte(t.Name() + "_" + getTimestampString())
+	families := map[string]map[string]string{
+		"test_family1": {"MIN_VERSIONS": "1"},
+		"test_family2": nil,
+		"other":        nil,
+	}
+	configuration := map[string]map[string]string{
+		"test_family1": {"gohbase.test.policy": "config1", "gohbase.test.custom": "stored"},
+		"test_family2": {"gohbase.test.policy": "config2"},
+	}
+	req := hrpc.NewCreateTable(t.Context(), name, families,
+		hrpc.ColumnFamilyConfiguration(configuration))
+	if err := ac.CreateTable(req); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := DeleteTable(ac, string(name)); err != nil {
+			t.Errorf("delete test table %q: %v", name, err)
+		}
+	})
+
+	describe, err := hrpc.NewGetTableDescriptors(t.Context(),
+		hrpc.DescribeTableNames([]*pb.TableName{{Namespace: []byte("default"), Qualifier: name}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemas, err := ac.GetTableSchema(describe)
+	if err != nil {
+		t.Fatalf("get table schema: %v", err)
+	}
+	if len(schemas) != 1 {
+		t.Fatalf("expected one schema for %q, got %d", name, len(schemas))
+	}
+
+	gotConfig := make(map[string]map[string]string)
+	gotMinVersions := make(map[string]string)
+	for _, family := range schemas[0].GetColumnFamilies() {
+		familyName := string(family.GetName())
+		if pairs := family.GetConfiguration(); len(pairs) > 0 {
+			settings := make(map[string]string, len(pairs))
+			for _, pair := range pairs {
+				settings[pair.GetName()] = pair.GetValue()
+			}
+			gotConfig[familyName] = settings
+		}
+		for _, attr := range family.GetAttributes() {
+			if string(attr.GetFirst()) == "MIN_VERSIONS" {
+				gotMinVersions[familyName] = string(attr.GetSecond())
+			}
+		}
+	}
+	if diff := cmp.Diff(configuration, gotConfig); diff != "" {
+		t.Errorf("family configuration (-want +got):\n%s", diff)
+	}
+	wantMinVersions := map[string]string{"test_family1": "1", "test_family2": "0", "other": "0"}
+	if diff := cmp.Diff(wantMinVersions, gotMinVersions); diff != "" {
+		t.Errorf("family MIN_VERSIONS (-want +got):\n%s", diff)
 	}
 }
 

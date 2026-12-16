@@ -7,6 +7,7 @@ package hrpc
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/tsuna/gohbase/pb"
 	"google.golang.org/protobuf/proto"
@@ -16,9 +17,10 @@ import (
 type CreateTable struct {
 	base
 
-	attributes map[string]string
-	families   map[string]map[string]string
-	splitKeys  [][]byte
+	attributes          map[string]string
+	families            map[string]map[string]string
+	familyConfiguration map[string]map[string]string
+	splitKeys           [][]byte
 }
 
 var defaultFamiliesAttributes = map[string]string{
@@ -79,6 +81,25 @@ func TableAttributes(attrs map[string]string) func(*CreateTable) {
 	}
 }
 
+// ColumnFamilyConfiguration sets configuration for the created table's column families.
+// The outer map is keyed by family name, and each inner map holds configuration keys and values.
+// Custom keys are accepted. Every family named here must also be declared in NewCreateTable.
+func ColumnFamilyConfiguration(configuration map[string]map[string]string) func(*CreateTable) {
+	return func(ct *CreateTable) {
+		ct.familyConfiguration = configuration
+	}
+}
+
+// ValidateColumnFamilies checks that all configured column families are declared in the request.
+func (ct *CreateTable) ValidateColumnFamilies() error {
+	for family := range ct.familyConfiguration {
+		if _, ok := ct.families[family]; !ok {
+			return fmt.Errorf("CreateTable: configuration for undeclared family %q", family)
+		}
+	}
+	return nil
+}
+
 // Name returns the name of this RPC call.
 func (ct *CreateTable) Name() string {
 	return "CreateTable"
@@ -109,6 +130,12 @@ func (ct *CreateTable) ToProto() proto.Message {
 			f.Attributes = append(f.Attributes, &pb.BytesBytesPair{
 				First:  []byte(k),
 				Second: []byte(v),
+			})
+		}
+		for k, v := range ct.familyConfiguration[family] {
+			f.Configuration = append(f.Configuration, &pb.NameStringPair{
+				Name:  proto.String(k),
+				Value: proto.String(v),
 			})
 		}
 		pbFamilies = append(pbFamilies, f)
