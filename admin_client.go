@@ -93,6 +93,9 @@ func (c *client) ClusterStatus() (*pb.ClusterStatus, error) {
 }
 
 func (c *client) CreateTable(t *hrpc.CreateTable) error {
+	if err := t.ValidateColumnFamilies(); err != nil {
+		return err
+	}
 	pbmsg, err := c.SendRPC(t)
 	if err != nil {
 		return err
