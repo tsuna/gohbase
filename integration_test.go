@@ -2842,6 +2842,155 @@ func TestListTableNames(t *testing.T) {
 
 }
 
+// TestCreateTableSchemaSettings creates tables and reads their schemas back
+// from HBase to verify which settings are saved. For the table, both built-in and custom table
+// configurations and attributes are returned as table attributes. For the column family, the
+// attributes and configurations are stored and returned separately by HBase.
+//
+// CreateTable only sends family attributes listed in defaultFamiliesAttributes. It drops
+// custom attributes and built-in HBase attributes outside that list. It returns
+// an error if the configuration names a family missing from the request.
+func TestCreateTableSchemaSettings(t *testing.T) {
+	const (
+		testFamily  = "test"
+		otherFamily = "random"
+	)
+	admin := gohbase.NewAdminClient(*host)
+	tests := []struct {
+		name                string
+		tableAttributes     map[string]string
+		familyAttributes    map[string]string
+		familyConfiguration map[string]map[string]string
+		wantFamilyAttrs     map[string]string
+		absentFamilyAttrs   []string
+		wantError           string
+	}{
+		{
+			name: "table-configurations-and-attributes-come-back-as-attributes",
+			tableAttributes: map[string]string{
+				"NORMALIZATION_ENABLED":         "true",       // built in table attribute
+				"TEST_CUSTOM_TABLE_ATTR":        "test_value", // custom table attribute
+				"hbase.hstore.compaction.ratio": "1.4",        // built in table configuration
+				"gohbase.test.table.policy":     "standard",   // custom table configuration
+			},
+		},
+		{
+			name: "family-attributes-that-are-not-in-defaults-are-not-sent",
+			familyAttributes: map[string]string{
+				"TTL":                     "86400",      // built in family attribute
+				"VERSIONS":                "2",          // built in family attribute
+				"NEW_VERSION_BEHAVIOR":    "true",       // built in family attribute, not sent
+				"TEST_CUSTOM_FAMILY_ATTR": "test_value", // custom attribute, not sent
+			},
+			wantFamilyAttrs:   map[string]string{"TTL": "86400", "VERSIONS": "2"},
+			absentFamilyAttrs: []string{"NEW_VERSION_BEHAVIOR", "TEST_CUSTOM_FAMILY_ATTR"},
+		},
+		{
+			name: "column-family-configurations-and-attributes-are-stored-and-returned-separately",
+			familyAttributes: map[string]string{
+				"TTL": "86400", // built in attribute
+			},
+			familyConfiguration: map[string]map[string]string{
+				testFamily: {
+					"hbase.hstore.compaction.ratio": "1.6",     // built in family configuration
+					"gohbase.test.family.policy":    "config2", // custom family configuration
+					"TTL":                           "3600",    // does not change the TTL attribute
+				},
+			},
+			wantFamilyAttrs: map[string]string{"TTL": "86400"},
+			absentFamilyAttrs: []string{
+				"hbase.hstore.compaction.ratio", "gohbase.test.family.policy",
+			},
+		},
+		{
+			name: "cannot-provide-configuration-for-family-not-declared-in-request",
+			familyConfiguration: map[string]map[string]string{
+				"undeclared": {
+					"gohbase.test.family.policy": "orphan", // custom config for a missing family
+				},
+			},
+			wantError: `configuration for undeclared family "undeclared"`,
+		},
+	}
+
+	attributes := func(pairs []*pb.BytesBytesPair) map[string]string {
+		values := make(map[string]string, len(pairs))
+		for _, pair := range pairs {
+			values[string(pair.GetFirst())] = string(pair.GetSecond())
+		}
+		return values
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			name := table + "_CREATE_" + test.name
+			req := hrpc.NewCreateTable(
+				t.Context(), []byte(name),
+				map[string]map[string]string{testFamily: test.familyAttributes, otherFamily: nil},
+				hrpc.TableAttributes(test.tableAttributes),
+				hrpc.ColumnFamilyConfiguration(test.familyConfiguration),
+			)
+			err := admin.CreateTable(req)
+			if err == nil {
+				t.Cleanup(func() {
+					if err := DeleteTable(admin, name); err != nil {
+						t.Errorf("delete table %q: %v", name, err)
+					}
+				})
+			}
+			if test.wantError != "" {
+				assert.ErrorContains(t, err, test.wantError)
+				return
+			}
+			if err != nil {
+				t.Fatalf("create table %q: %v", name, err)
+			}
+
+			describe, err := hrpc.NewGetTableDescriptors(t.Context(),
+				hrpc.DescribeTableNames([]*pb.TableName{
+					{Namespace: []byte("default"), Qualifier: []byte(name)},
+				}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			schemas, err := admin.GetTableSchema(describe)
+			if err != nil {
+				t.Fatalf("get schema for %q: %v", name, err)
+			}
+			if !assert.Len(t, schemas, 1) {
+				return
+			}
+			schema := schemas[0]
+			assert.Subset(t, attributes(schema.GetAttributes()), test.tableAttributes)
+			assert.Empty(t, schema.GetConfiguration(),
+				"table configuration reads back as attributes")
+
+			families := make(map[string]*pb.ColumnFamilySchema)
+			for _, family := range schema.GetColumnFamilies() {
+				families[string(family.GetName())] = family
+			}
+			if !assert.Contains(t, families, testFamily) ||
+				!assert.Contains(t, families, otherFamily) {
+				return
+			}
+			family := families[testFamily]
+			gotFamilyAttrs := attributes(family.GetAttributes())
+			assert.Subset(t, gotFamilyAttrs, test.wantFamilyAttrs)
+			for _, key := range test.absentFamilyAttrs {
+				assert.NotContains(t, gotFamilyAttrs, key)
+			}
+			gotConfig := make(map[string]string)
+			for _, pair := range family.GetConfiguration() {
+				gotConfig[pair.GetName()] = pair.GetValue()
+			}
+			wantConfig := test.familyConfiguration[testFamily]
+			assert.Len(t, gotConfig, len(wantConfig))
+			assert.Subset(t, gotConfig, wantConfig)
+			assert.Empty(t, families[otherFamily].GetConfiguration())
+		})
+	}
+}
+
 func TestGetTableSchema(t *testing.T) {
 	ac := gohbase.NewAdminClient(*host)
 	tables := []string{
