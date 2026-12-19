@@ -54,6 +54,7 @@ func NewCreateTable(ctx context.Context, table []byte,
 	for _, option := range options {
 		option(ct)
 	}
+	// TODO: support custom family attributes
 	for family, attrs := range families {
 		ct.families[family] = make(map[string]string, len(defaultFamiliesAttributes))
 		for k, dv := range defaultFamiliesAttributes {
